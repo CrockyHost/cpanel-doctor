@@ -3,6 +3,21 @@
 All notable changes to **cPanel Doctor** are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.8.0] - 2026-12-04
+### Added
+- `ftp-domain-cert` patch: fixes **FTPS presenting the server hostname
+  certificate on `ftp.<domain>`**. cPanel gives each dedicated-IP account a
+  ProFTPd vhost named `ftp.<domain>` whose TLS block points at the FTP service
+  certificate (`/etc/ftpd-rsa.pem`, issued for the hostname), so FileZilla and
+  WinSCP warned on every connection to `ftp.djep-iasi.ro` while its site and mail
+  ports already served the domain's `*.djep-iasi.ro` certificate. The vhost now
+  points at `/var/cpanel/ssl/apache_tls/<vhost>/certificates` (with the chain,
+  which ProFTPd does not send otherwise) and `combined`, checked with
+  `proftpd -t` and rolled back on failure. Hooks on AutoSSL and manual
+  certificate installs send SIGHUP to the ProFTPd master after a renewal, so the
+  new certificate is loaded without cutting sessions. Shared-IP domains are not
+  covered (no SNI vhosts in cPanel's ProFTPd config).
+
 ## [0.7.0] — 2026-11-18
 ### Added
 - `lastlogin-date` patch — fixes **every cPanel login recorded with the same wrong

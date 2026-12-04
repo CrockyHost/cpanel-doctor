@@ -12,6 +12,7 @@ from cpanel_doctor.patches import lshttpd_pidfile as lpf
 from cpanel_doctor.patches import lsws_suspend_reload as lsr
 from cpanel_doctor.patches import lsws_ssl_reload as lsl
 from cpanel_doctor.patches import lastlogin_date as lld
+from cpanel_doctor.patches import ftp_domain_cert as fdc
 from cpanel_doctor.patches.account_startdate import AccountStartdatePatch
 from cpanel_doctor.patches.https_redirect_date import HttpsRedirectDatePatch
 from cpanel_doctor.patches.pdns_upcp_removal import PdnsUpcpRemovalPatch
@@ -21,6 +22,7 @@ from cpanel_doctor.patches.lsws_suspend_reload import LswsSuspendReloadPatch
 from cpanel_doctor.patches.lsws_ssl_reload import LswsSslReloadPatch
 from cpanel_doctor.patches.pg_cpses import PgCpsesPatch
 from cpanel_doctor.patches.lastlogin_date import LastloginDatePatch
+from cpanel_doctor.patches.ftp_domain_cert import FtpDomainCertPatch
 
 
 def test_patches_discovered():
@@ -37,6 +39,7 @@ def test_patches_discovered():
     assert "lshttpd-pidfile" in registry
     assert "lsws-ssl-reload" in registry
     assert "lastlogin-date" in registry
+    assert "ftp-domain-cert" in registry
 
 
 def test_pg_cpses_components_well_formed():
@@ -1088,3 +1091,219 @@ def test_lastlogin_date_fixer_skips_symlinks_and_garbage(tmp_path):
     assert "skip=2" in res.stdout
     assert victim.read_text() == "198.51.100.9 # 2026-10-08 20:06:22 +0300"
     assert junk.read_text() == "not a lastlogin line"
+
+
+# -- ftp-domain-cert ---------------------------------------------------------
+
+# The shape cPanel's build_ftp_conf writes: a main server, then one IP-based
+# vhost per dedicated IP, each with its own mod_tls block on the service cert.
+_PROFTPD_CONF = """ServerName "ProFTPD Default Installation"
+<IfModule mod_tls.c>
+    TLSEngine on
+    TLSRSACertificateFile /etc/ftpd-rsa.pem
+    TLSRSACertificateKeyFile /etc/ftpd-rsa-key.pem
+</IfModule>
+Port 21
+<VirtualHost 192.0.2.10>
+  ServerName ftp.good.example
+  AuthUserFile /etc/proftpd/alice
+
+  <IfModule mod_tls.c>
+      TLSEngine on
+      TLSRequired off
+      TLSRSACertificateFile /etc/ftpd-rsa.pem
+      TLSRSACertificateKeyFile /etc/ftpd-rsa-key.pem
+      TLSVerifyClient off
+  </IfModule>
+  <IfModule mod_wrap.c>
+      TCPServiceName ftp
+  </IfModule>
+</VirtualHost>
+
+<VirtualHost 192.0.2.11>
+  ServerName ftp.selfsigned.example
+  <IfModule mod_tls.c>
+      TLSEngine on
+      TLSRSACertificateFile /etc/ftpd-rsa.pem
+      TLSRSACertificateKeyFile /etc/ftpd-rsa-key.pem
+  </IfModule>
+</VirtualHost>
+
+<VirtualHost 192.0.2.12>
+  ServerName ftp.other.example
+  <IfModule mod_tls.c>
+      TLSEngine on
+      TLSRSACertificateFile /etc/ftpd-rsa.pem
+      TLSRSACertificateKeyFile /etc/ftpd-rsa-key.pem
+  </IfModule>
+</VirtualHost>
+"""
+
+
+def _ftp_env(tmp_path, monkeypatch, conf=_PROFTPD_CONF, ftpserver="proftpd",
+             ca=("good.example", "other.example"), covers=None):
+    """A fake ProFTPd + apache_tls layout.
+
+    ``ca`` are the vhosts whose certificate is CA-issued; ``covers`` maps a vhost
+    to the names its certificate is valid for (default: the domain and its
+    one-level wildcard). ``other.example`` is made to cover an unrelated name so
+    the "certificate does not name it" path is exercised.
+    """
+    conf_file = tmp_path / "proftpd.conf"
+    conf_file.write_text(conf)
+    cpconf = tmp_path / "cpanel.config"
+    cpconf.write_text(f"ftpserver={ftpserver}\n")
+    hooks = tmp_path / "manage_hooks"
+    hooks.write_text("#!/bin/sh\n")
+    tls = tmp_path / "apache_tls"
+    for vhost in ("good.example", "selfsigned.example", "other.example"):
+        (tls / vhost).mkdir(parents=True)
+        (tls / vhost / "certificates").write_text("cert")
+        (tls / vhost / "combined").write_text("key+cert")
+    covers = covers if covers is not None else {"other.example": {"unrelated.example"}}
+
+    def _names(r, path):
+        vhost = os.path.basename(os.path.dirname(path))
+        return set(covers.get(vhost, {vhost, f"*.{vhost}"}))
+
+    monkeypatch.setattr(fdc, "PROFTPD_CONF", str(conf_file))
+    monkeypatch.setattr(fdc, "CPANEL_CONFIG", str(cpconf))
+    monkeypatch.setattr(fdc, "MANAGE_HOOKS", str(hooks))
+    monkeypatch.setattr(fdc, "APACHE_TLS_DIR", str(tls))
+    monkeypatch.setattr(fdc, "HOOK_PATH", str(tmp_path / "ftp_reload.sh"))
+    monkeypatch.setattr(fdc, "_sni_candidate_domains", lambda r: {})
+    monkeypatch.setattr(fdc, "_is_ca_signed", lambda r, p: any(f"/{d}/" in p for d in ca))
+    monkeypatch.setattr(fdc, "_cert_names", _names)
+    monkeypatch.setattr(fdc, "_registered_events", lambda r: set())
+    return conf_file, tls
+
+
+def test_ftp_cert_components_well_formed():
+    comps = FtpDomainCertPatch().components()
+    assert [c.key for c in comps] == ["hook_script", "hook_autossl", "hook_manual", "vhost_certs"]
+    for c in comps:
+        assert callable(c.present) and callable(c.apply) and callable(c.remove)
+
+
+def test_ftp_cert_parses_vhosts_and_their_tls_block():
+    vhosts = fdc._parse_vhosts(_PROFTPD_CONF.splitlines(keepends=True))
+    assert [(v.ip, v.server_name) for v in vhosts] == [
+        ("192.0.2.10", "ftp.good.example"),
+        ("192.0.2.11", "ftp.selfsigned.example"),
+        ("192.0.2.12", "ftp.other.example"),
+    ]
+    good = vhosts[0]
+    # The main server's TLS block and the mod_wrap block are not the vhost's TLS.
+    assert fdc._current_paths(good) == fdc._Paths("/etc/ftpd-rsa.pem", "/etc/ftpd-rsa-key.pem", "")
+    assert "tcpservicename" not in good.tls
+
+
+def test_ftp_cert_ftp_domain():
+    assert fdc._ftp_domain("ftp.example.ro") == "example.ro"
+    assert fdc._ftp_domain("ftp.ro") == ""
+    assert fdc._ftp_domain("example.ro") == ""
+
+
+def test_ftp_cert_only_ca_certs_that_name_the_vhost(tmp_path, monkeypatch):
+    # selfsigned.example has a placeholder, other.example a cert for another
+    # name: both keep cPanel's default. Only good.example is flagged.
+    _, tls = _ftp_env(tmp_path, monkeypatch)
+    runner = Runner()
+    wrong = fdc._wrong_vhosts(runner)
+    assert [vh.server_name for vh, _ in wrong] == ["ftp.good.example"]
+    assert wrong[0][1] == fdc._Paths(
+        str(tls / "good.example" / "certificates"),
+        str(tls / "good.example" / "combined"),
+        str(tls / "good.example" / "certificates"),
+    )
+    patch = FtpDomainCertPatch()
+    assert patch.applicable(runner)[0] is True
+    assert patch.state(runner) == PatchState.NOT_APPLIED
+
+
+def test_ftp_cert_bare_domain_cert_is_enough(tmp_path, monkeypatch):
+    # A certificate for the bare domain (no ftp. SAN, no wildcard) still beats
+    # the hostname one for clients that connect to the domain itself.
+    _ftp_env(tmp_path, monkeypatch, covers={"good.example": {"good.example"},
+                                            "other.example": {"unrelated.example"}})
+    assert [vh.server_name for vh, _ in fdc._wrong_vhosts(Runner())] == ["ftp.good.example"]
+
+
+def test_ftp_cert_apply_then_remove_roundtrip(tmp_path, monkeypatch):
+    conf, tls = _ftp_env(tmp_path, monkeypatch)
+    reloads = []
+    monkeypatch.setattr(fdc, "_config_ok", lambda r: (True, ""))
+    monkeypatch.setattr(fdc, "_reload_proftpd", lambda r: reloads.append(1))
+    comp = {c.key: c for c in FtpDomainCertPatch().components()}["vhost_certs"]
+    runner = Runner()
+
+    comp.apply(runner)
+    text = conf.read_text()
+    certs = tls / "good.example" / "certificates"
+    assert f"      TLSRSACertificateFile {certs}\n" in text
+    assert f"      TLSRSACertificateKeyFile {tls / 'good.example' / 'combined'}\n" in text
+    # Without the chain ProFTPd sends the leaf alone and clients cannot verify it.
+    assert f"      TLSCertificateChainFile {certs}\n" in text
+    assert text.count("/etc/ftpd-rsa.pem") == 3   # main + the two ineligible vhosts
+    assert comp.present(runner) is True
+    assert reloads == [1]
+    assert (tmp_path / "proftpd.conf.cpanel-doctor.orig").read_text() == _PROFTPD_CONF
+
+    comp.remove(runner)
+    assert conf.read_text() == _PROFTPD_CONF
+    assert reloads == [1, 1]
+
+
+def test_ftp_cert_apply_rolls_back_when_proftpd_rejects_it(tmp_path, monkeypatch):
+    conf, _ = _ftp_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(fdc, "_config_ok", lambda r: (False, "Fatal: bad cert"))
+    monkeypatch.setattr(fdc, "_reload_proftpd", lambda r: None)
+    comp = {c.key: c for c in FtpDomainCertPatch().components()}["vhost_certs"]
+    try:
+        comp.apply(Runner())
+    except fdc.RunnerError as exc:
+        assert "restored" in str(exc)
+    else:
+        raise AssertionError("apply must fail when proftpd -t rejects the config")
+    assert conf.read_text() == _PROFTPD_CONF
+
+
+def test_ftp_cert_dry_run_changes_nothing(tmp_path, monkeypatch):
+    conf, _ = _ftp_env(tmp_path, monkeypatch)
+    patch = FtpDomainCertPatch()
+    runner = Runner(dry_run=True)
+    patch.apply(runner)
+    assert conf.read_text() == _PROFTPD_CONF
+    assert not (tmp_path / "ftp_reload.sh").exists()
+    ran = [a.target for a in runner.actions if a.kind == "run"]
+    assert any("AutoSSL::installssl" in t for t in ran)
+    assert any("SSL::installssl" in t for t in ran)
+    assert any("--signal=HUP" in t and "proftpd" in t for t in ran)
+
+
+def test_ftp_cert_not_applicable(tmp_path, monkeypatch):
+    _ftp_env(tmp_path, monkeypatch, ftpserver="pure-ftpd")
+    ok, why = FtpDomainCertPatch().applicable(Runner())
+    assert ok is False and "pure-ftpd" in why
+
+    shared_only = tmp_path / "shared-only"
+    shared_only.mkdir()
+    _ftp_env(shared_only, monkeypatch, conf=_PROFTPD_CONF.split("<VirtualHost")[0])
+    patch = FtpDomainCertPatch()
+    ok, why = patch.applicable(Runner())
+    assert ok is False and "shared-IP" in why
+    assert patch.state(Runner()) == PatchState.NOT_APPLICABLE
+
+
+def test_ftp_cert_script_roundtrip(tmp_path, monkeypatch):
+    _ftp_env(tmp_path, monkeypatch)
+    comp = {c.key: c for c in FtpDomainCertPatch().components()}["hook_script"]
+    runner = Runner()
+    assert comp.present(runner) is False
+    comp.apply(runner)
+    body = (tmp_path / "ftp_reload.sh").read_text()
+    assert fdc.MARKER in body
+    assert "--kill-who=main" in body     # never signal the session children
+    assert "flock -n" in body and "DEBOUNCE=" in body
+    comp.remove(runner)
+    assert comp.present(runner) is False

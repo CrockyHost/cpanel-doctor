@@ -9,6 +9,7 @@ detection, idempotent apply, surgical re-apply and clean removal all come for fr
 |----|-------|
 | [`account-startdate`](#account-startdate--new-accounts-get-a-past-creation-date) | new accounts recorded with a creation date in the past |
 | [`https-redirect-date`](#https-redirect-date--force-https-redirect-greyed-out) | greyed-out **Force HTTPS Redirect** toggle |
+| [`ftp-domain-cert`](#ftp-domain-cert-ftps-presents-the-hostname-certificate-on-ftpdomain) | FTPS on port 21 presenting the server hostname cert on `ftp.<domain>` (dedicated IPs) |
 | [`lastlogin-date`](#lastlogin-date--logins-recorded-with-a-wrong-date) | every cPanel login recorded with the same wrong date in `~/.lastlogin` |
 | [`lshttpd-pidfile`](#lshttpd-pidfile--litespeed-systemd-unit-points-at-the-wrong-pid-file) | `systemctl restart lshttpd` timing out after 90s and leaving the unit failed |
 | [`lsws-ssl-reload`](#lsws-ssl-reload--new-certificates-are-not-served-until-litespeed-restarts) | a newly issued certificate not served, the domain answered with the server hostname's cert |
@@ -35,6 +36,44 @@ Components `hook_script` (the Perl hook on disk) and `hook_registration` (the
 `manage_hooks` entry). It fixes accounts created **after** it is applied; it does
 not rewrite pre-existing dates. Neither component is a vendor file, but if either
 goes missing it reads as **DRIFTED** and is healed by `reapply` / the post-upcp hook.
+
+## `ftp-domain-cert`: FTPS presents the hostname certificate on `ftp.<domain>`
+For every account with a **dedicated IP**, cPanel's `build_ftp_conf` writes an
+IP-based `<VirtualHost>` into `/etc/proftpd.conf` named `ftp.<domain>`, but its
+`mod_tls` block points at the FTP *service* certificate (`/etc/ftpd-rsa.pem`),
+which is issued for the server hostname. The domain already owns a valid
+certificate (AutoSSL issues `*.<domain>`, which the site, cPanel and the mail
+ports serve), yet port 21 hands out the hostname one:
+
+```
+$ openssl s_client -starttls ftp -connect ftp.example.com:21 | openssl x509 -noout -subject
+subject=CN = server-hostname.example-host.net     # wrong: not ftp.example.com
+```
+
+FileZilla, WinSCP and other clients that check the name warn on every connection.
+
+Component `vhost_certs` points each such vhost at the certificate cPanel keeps for
+the domain's web vhost: `TLSRSACertificateFile` and `TLSCertificateChainFile` to
+`/var/cpanel/ssl/apache_tls/<vhost>/certificates` (leaf plus chain; ProFTPd sends
+only the leaf from the first directive, so without the chain clients cannot
+verify it) and `TLSRSACertificateKeyFile` to `combined`. A vhost is rewritten only
+when that certificate is CA-issued and names `ftp.<domain>` or `<domain>`. The
+edited file is checked with `proftpd -t` and rolled back if it fails; a one-time
+copy is kept as `proftpd.conf.cpanel-doctor.orig`. ProFTPd then gets SIGHUP on its
+master process only, so sessions in progress are not cut.
+
+AutoSSL renews the certificate in place, but ProFTPd reads it only at start and on
+SIGHUP. Components `hook_script`, `hook_autossl` and `hook_manual` install a
+reload script on `Whostmgr::AutoSSL::installssl` and `Whostmgr::SSL::installssl`
+(post) that repeats the SIGHUP, coalescing an AutoSSL burst into one reload with a
+non-blocking lock and a 20s debounce (as `lsws-ssl-reload` does).
+
+`build_ftp_conf` keeps the edit: it only adds a TLS block to a vhost that has
+none. A vhost cPanel recreates (IP change, restore) comes back on the hostname
+certificate, reads as **DRIFTED** and is healed by `reapply` / the post-upcp hook.
+`remove` puts cPanel's default paths back. **Shared IPs are not covered**: there
+ProFTPd can only tell domains apart through SNI and name-based vhosts, which cPanel
+does not generate; such a host reads **n/a** when it has no dedicated-IP vhost.
 
 ## `https-redirect-date` — Force HTTPS Redirect greyed out
 The **Force HTTPS Redirect** toggle in *cPanel » Domains* is greyed out even

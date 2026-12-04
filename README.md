@@ -61,12 +61,13 @@ It registers a cPanel Standardized Hook on `System::upcp` (post stage) that runs
 
 ## Patches
 
-Nine patches ship today — see **[PATCHES.md](PATCHES.md)** for full descriptions,
+Ten patches ship today — see **[PATCHES.md](PATCHES.md)** for full descriptions,
 security notes and a guide to writing your own.
 
 | ID | Fixes |
 |----|-------|
 | `account-startdate` | new accounts recorded with a creation date in the past |
+| `ftp-domain-cert` | FTPS presenting the server hostname cert on `ftp.<domain>` (dedicated IPs) |
 | `https-redirect-date` | greyed-out **Force HTTPS Redirect** toggle |
 | `lastlogin-date` | every cPanel login recorded with the same wrong date in `~/.lastlogin` |
 | `lshttpd-pidfile` | `systemctl restart lshttpd` timing out after 90s, unit left failed |
